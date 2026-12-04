@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from PIL import Image
@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from archive_article import ArchiveError, archive, article_url, get_image, main, parse_article
 
 URL = "https://mp.weixin.qq.com/s/example"
+LONG = "https://mp.weixin.qq.com/s?__biz=biz%3D%3D&mid=42&idx=1&sn=signature"
 IMG = "https://mmbiz.qpic.cn/mmbiz_png/example/0?wx_fmt=png"
 
 
@@ -118,6 +119,62 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("--output", error.getvalue())
         fetch_mock.assert_not_called()
         archive_mock.assert_not_called()
+
+    def test_ima_title_resolves_once_and_reports_partial_archive(self):
+        ima_responses = [
+            {"info_list": [{"kb_id": "personal", "base_type": "个人知识库"}]},
+            {"info_list": [{"media_id": "article", "title": "测试文章"}]},
+            {"media_type": 6, "url_info": {"url": LONG + "&poc_token=private"}},
+        ]
+        conversion = {"outputs": [{"data": {"long_url": LONG, "short_url": URL}}]}
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["archive_article.py", "--ima-title", "测试文章", "--output", str(self.root)]), \
+                patch("resolve_article.ima_request", side_effect=ima_responses) as ima, \
+                patch("resolve_article.sandbase_request", return_value=conversion) as sandbase, \
+                patch("archive_article.fetch", side_effect=[page(f'正文<img src="{IMG}"><iframe></iframe>').encode(), png()]) as fetch, \
+                redirect_stdout(output):
+            self.assertEqual(main(), 2)
+        self.assertEqual([call.args[0] for call in ima.call_args_list],
+                         ["search_knowledge_base", "search_knowledge", "get_media_info"])
+        sandbase.assert_called_once_with(LONG)
+        self.assertEqual(fetch.call_args_list[0].args, (URL,))
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["source_url"], result["images_saved"], result["unsupported_embeds"]), (URL, 1, 1))
+        self.assertIn("正文", (Path(result["output"]) / "article.md").read_text())
+
+    def test_mismatched_conversion_stops_before_fetch(self):
+        conversion = {"outputs": [{"data": {"long_url": LONG.replace("mid=42", "mid=99"), "short_url": URL}}]}
+        with patch.object(sys, "argv", ["archive_article.py", LONG, "--output", str(self.root)]), \
+                patch("resolve_article.sandbase_request", return_value=conversion) as sandbase, \
+                patch("archive_article.fetch") as fetch, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main(), 1)
+        self.assertIn("文章标识", error.getvalue())
+        sandbase.assert_called_once_with(LONG)
+        fetch.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_ambiguous_title_stops_before_conversion(self):
+        ima_responses = [
+            {"info_list": [{"kb_id": "personal", "base_type": "个人知识库"}]},
+            {"info_list": [{"media_id": "first", "title": "同名文章"},
+                           {"media_id": "second", "title": "同名文章"}]},
+        ]
+        with patch.object(sys, "argv", ["archive_article.py", "--ima-title", "同名文章", "--output", str(self.root)]), \
+                patch("resolve_article.ima_request", side_effect=ima_responses) as ima, \
+                patch("resolve_article.sandbase_request") as sandbase, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main(), 1)
+        self.assertIn("多篇同名资料", error.getvalue())
+        self.assertEqual(ima.call_count, 2)
+        sandbase.assert_not_called()
+
+    def test_saved_long_link_does_not_require_sandbase(self):
+        html_file = self.root / "saved.html"
+        html_file.write_text(page("保存的正文"))
+        with patch.object(sys, "argv", ["archive_article.py", LONG, "--html", str(html_file), "--output", str(self.root)]), \
+                patch("resolve_article.sandbase_request") as sandbase, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(), 0)
+        sandbase.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["source_url"], LONG)
 
     def test_gif_bytes_preserved(self):
         buf = io.BytesIO()

@@ -1,6 +1,6 @@
 # 公众号单篇图文抓取
 
-输入一个已知公众号链接及输出目录，生成正文 Markdown、离线 HTML、本地图片和完整度报告。当前实现优先直接 HTTP，后备为 Chrome 完整网页导入。
+输入公众号短链、长链或 ima 中的公众号文章标题，生成正文 Markdown、离线 HTML、本地图片和完整度报告。短链直接抓取。长链通过 SandBase 转成短链后抓取。
 
 只负责抓取和生成文件。调用者决定输出位置，并独立处理最终存储、权限、知识库导入或同步。本项目不保存个人配置，不预设存储目录。
 
@@ -12,7 +12,11 @@
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python scripts/archive_article.py 'https://mp.weixin.qq.com/s/ARTICLE_ID' --output '/path/to/output'
+.venv/bin/python scripts/archive_article.py 'https://mp.weixin.qq.com/s?__biz=…&mid=…&idx=…&sn=…' --output '/path/to/output'
+.venv/bin/python scripts/archive_article.py --ima-title '完整文章标题' --output '/path/to/output'
 ```
+
+按标题检索使用已授权的 ima 官方 Skill（默认位于 `~/.codex/skills/ima-skill`，也可设置 `IMA_SKILL_DIR`），可加 `--ima-kb '知识库名称'` 限定搜索。长链转换需要 `SANDBASE_API_KEY` 或 macOS 钥匙串中的 `SandBase` 项目。
 
 导入 Chrome 保存的页面：
 

@@ -20,6 +20,8 @@ from bs4 import BeautifulSoup
 from markdownify import markdownify
 from PIL import Image
 
+from resolve_article import ima_article_url, to_short_link
+
 MAX_BYTES = 40 * 1024 * 1024
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
@@ -221,18 +223,30 @@ def archive(source, url, output_root, *, local_html=None, fetcher=fetch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("url")
+    parser.add_argument("url", nargs="?", help="微信公众号长链或短链")
+    parser.add_argument("--ima-title", help="ima 知识库里的完整文章标题")
+    parser.add_argument("--ima-kb", help="指定 ima 知识库的完整名称")
     parser.add_argument("--html", type=Path, help="Chrome 保存的完整网页 HTML；资源文件夹留在同级")
     parser.add_argument("--output", type=Path, required=True,
                         help="调用者指定的输出目录；不自动选择知识库或永久存储位置")
     args = parser.parse_args()
+    if bool(args.url) == bool(args.ima_title):
+        parser.error("请提供文章链接或 --ima-title，两者选一")
+    if args.ima_kb and not args.ima_title:
+        parser.error("--ima-kb 只能和 --ima-title 一起使用")
+    if args.html and args.ima_title:
+        parser.error("导入 HTML 时请提供原始文章链接")
     try:
-        url = article_url(args.url)
+        url = article_url(ima_article_url(args.ima_title, args.ima_kb) if args.ima_title else args.url)
+        if not args.html and urllib.parse.urlsplit(url).path == "/s":
+            url = to_short_link(url)
         source = args.html.read_text(encoding="utf-8-sig") if args.html else fetch(url).decode("utf-8-sig", errors="replace")
-        dest, report = archive(source, url, args.output, local_html=args.html)
+        dest, report = archive(source, url, args.output, local_html=args.html, fetcher=fetch)
         print(json.dumps({"output": str(dest.resolve()), "status": report["status"],
+                          "source_url": report["source_url"],
                           "images_saved": report["images_saved"], "images_failed": report["images_failed"],
-                          "unsupported_embeds": report["unsupported_embeds"]}, ensure_ascii=False))
+                          "unsupported_embeds": report["unsupported_embeds"], "warnings": report["warnings"]},
+                         ensure_ascii=False))
         return 0 if report["status"] == "complete" else 2
     except (ArchiveError, OSError, ValueError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
