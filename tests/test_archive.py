@@ -4,12 +4,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import wave
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from archive_article import ArchiveError, archive, article_url, get_image, main, parse_article
+from archive_article import ArchiveError, ArchiveOptions, archive, article_url, get_image, main
 
 URL = "https://mp.weixin.qq.com/s/example"
 LONG = "https://mp.weixin.qq.com/s?__biz=biz%3D%3D&mid=42&idx=1&sn=signature"
@@ -47,12 +48,34 @@ class ArchiveTests(unittest.TestCase):
         self.assertLess(md.index("assets/"), md.index("中间"))
         self.assertLess(md.rindex("assets/"), md.index("结束"))
         self.assertEqual(report["status"], "complete")
+        asset = dest / report["resources"][0]["path"]
+        self.assertEqual(asset.suffix, ".webp")
+        with Image.open(asset) as image, Image.open(io.BytesIO(png())) as expected:
+            self.assertEqual(image.convert("RGB").tobytes(), expected.convert("RGB").tobytes())
+        self.assertFalse((dest / "source.html.txt").exists())
+        self.assertFalse((dest / "article.html").exists())
 
     def test_verification_and_empty_pages_rejected(self):
         for source in ('<h1>环境异常，请验证</h1>', page(""), '<div id="js_content">假正文</div>'):
             with self.assertRaises(ArchiveError):
                 archive(source, URL, self.root)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_jpeg_is_archived_as_a_single_frame_with_exact_backup(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (96, 64), "navy").save(buffer, format="JPEG")
+        jpeg = buffer.getvalue()
+        src = "https://mmbiz.qpic.cn/mmbiz_jpg/example/0?wx_fmt=jpeg"
+        dest, report = archive(page(f'<img src="{src}">'), URL, self.root, fetcher=lambda _: jpeg,
+                               options=ArchiveOptions(backup_originals=True))
+        self.assertEqual((report["status"], report["images_saved"], report["animations_to_review"]),
+                         ("complete", 1, 0))
+        record = report["resources"][0]
+        self.assertEqual(record["frame_count"], 1)
+        self.assertEqual((dest / record["original_backup_path"]).read_bytes(), jpeg)
+        with Image.open(dest / record["path"]) as reading, Image.open(io.BytesIO(jpeg)) as original:
+            self.assertEqual(reading.convert("RGB").tobytes(), original.convert("RGB").tobytes())
+        self.assertIn(record["path"], (dest / "article.md").read_text())
 
     def test_invalid_image_is_partial_and_not_saved(self):
         dest, report = archive(page(f'<img src="{IMG}">'), URL, self.root, fetcher=lambda _: b'<html>denied</html>')
@@ -84,7 +107,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_html_is_inert_and_preserves_table(self):
         source = page('<script>alert(1)</script><p onclick="evil()">文字<a href="javascript:evil()">链接</a></p><table><tr><th>A</th></tr><tr><td>B</td></tr></table>')
-        dest, report = archive(source, URL, self.root)
+        dest, report = archive(source, URL, self.root, options=ArchiveOptions(keep_html=True))
         preview = (dest / "article.html").read_text()
         self.assertNotIn("evil", preview)
         self.assertNotIn("<script", preview)
@@ -176,13 +199,113 @@ class ArchiveTests(unittest.TestCase):
         sandbase.assert_not_called()
         self.assertEqual(json.loads(output.getvalue())["source_url"], LONG)
 
-    def test_gif_bytes_preserved(self):
+    def test_original_gif_bytes_preserved_when_requested(self):
         buf = io.BytesIO()
         Image.new("RGB", (8, 8), "red").save(buf, format="GIF", save_all=True,
                                                append_images=[Image.new("RGB", (8, 8), "blue")], duration=100, loop=0)
         data = buf.getvalue()
-        dest, report = archive(page(f'<img src="{IMG}">'), URL, self.root, fetcher=lambda _: data)
+        dest, report = archive(page(f'<img src="{IMG}">'), URL, self.root, fetcher=lambda _: data,
+                               options=ArchiveOptions(original_gifs=True))
         self.assertEqual((dest / report["resources"][0]["path"]).read_bytes(), data)
+
+
+    def test_default_gif_keyframes_and_explicit_compact_animation(self):
+        data = io.BytesIO()
+        frames = [Image.new("RGB", (1080, 720), color) for color in ("red", "green", "blue")]
+        frames[0].save(data, format="GIF", save_all=True, append_images=frames[1:], duration=[100, 150, 200], loop=0)
+        source = page(f'<p>前</p><img src="{IMG}" alt="步骤"><p>后</p>')
+        dest, report = archive(source, URL, self.root, fetcher=lambda _: data.getvalue())
+        asset = report["resources"][0]
+        self.assertEqual(asset["transformation"], "webp-keyframes")
+        self.assertEqual(report["animations_to_review"], 1)
+        reading = (dest / "article.md").read_text()
+        for frame, capture in zip(frames, asset["files"]):
+            with Image.open(dest / capture["path"]) as image:
+                self.assertFalse(image.is_animated)
+                self.assertEqual(image.convert("RGB").tobytes(), frame.tobytes())
+            self.assertIn(capture["path"], reading)
+
+        dest, report = archive(source, URL, self.root, fetcher=lambda _: data.getvalue(),
+                               options=ArchiveOptions(image_decisions={1: "animate"}))
+        asset = report["resources"][0]
+        self.assertEqual(asset["transformation"], "webp-animation")
+        self.assertEqual(report["animations_to_review"], 0)
+        with Image.open(dest / asset["path"]) as animation:
+            self.assertEqual(animation.n_frames, 3)
+            self.assertEqual(animation.size, (960, 640))
+            for i, duration in enumerate((100, 150, 200)):
+                animation.seek(i)
+                animation.load()
+                self.assertEqual(animation.info["duration"], duration)
+
+    def test_omit_and_backup_original_static_images(self):
+        other = "https://mmbiz.qpic.cn/example/decorative.png"
+        fetcher = unittest.mock.Mock(return_value=png())
+        src = page(f'<img src="{IMG}"><img src="{other}">')
+        dest, report = archive(src, URL, self.root, fetcher=fetcher,
+                               options=ArchiveOptions(backup_originals=True, image_decisions={2: "omit"}))
+        self.assertEqual(report["images_omitted"], 1)
+        for record in report["resources"]:
+            self.assertEqual((dest / record["original_backup_path"]).read_bytes(), png())
+        self.assertNotIn("original/", (dest / "article.md").read_text())
+
+        fetcher.reset_mock()
+        dest, report = archive(src, URL, self.root, fetcher=fetcher,
+                               options=ArchiveOptions(original_images=True, image_decisions={2: "omit"}))
+        fetcher.assert_called_once_with(IMG)
+        self.assertEqual((dest / report["resources"][0]["path"]).read_bytes(), png())
+
+    def test_media_default_skips_payloads_and_player_fallback_images(self):
+        src = page(f'正文<video src="https://v.qq.com/p/demo.mp4"><img src="{IMG}"></video>'
+                   f'<audio src="https://weixin.qq.com/a/demo.wav"><img src="{IMG}"></audio>'
+                   '<iframe src="//player.bilibili.com/player.html"></iframe>')
+        fetcher = unittest.mock.Mock()
+        dest, report = archive(src, URL, self.root, fetcher=fetcher)
+        fetcher.assert_not_called()
+        self.assertEqual((report["status"], report["media_skipped"], report["unsupported_embeds"]), ("complete", 3, 0))
+        reading = (dest / "article.md").read_text()
+        self.assertIn("音频占位", reading)
+        self.assertIn("视频占位", reading)
+
+    def test_explicit_saved_audio_and_unavailable_video(self):
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as sound:
+            sound.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            sound.writeframes(b"\\0\\0" * 40)
+        path = self.root / "article_files"
+        path.mkdir()
+        audio = buffer.getvalue()
+        (path / "audio.wav").write_bytes(audio)
+        source = page('正文<audio><source src="article_files/audio.wav?token=secret"></audio>'
+                      '<iframe src="//player.bilibili.com/player.html"></iframe>')
+        fetcher = unittest.mock.Mock()
+        dest, report = archive(source, URL, self.root / "out", local_html=self.root / "saved.html",
+                               fetcher=fetcher, options=ArchiveOptions(include_media=True, backup_originals=True))
+        fetcher.assert_not_called()
+        self.assertEqual((report["status"], report["media_saved"], report["unsupported_embeds"]), ("partial", 1, 1))
+        record = report["resources"][0]
+        self.assertEqual((dest / record["path"]).read_bytes(), audio)
+        self.assertEqual((dest / record["original_backup_path"]).read_bytes(), audio)
+        self.assertNotIn("secret", (dest / "manifest.json").read_text())
+        self.assertIn(record["path"], (dest / "article.md").read_text())
+
+    def test_merged_table_relationships_survive_in_markdown(self):
+        source = page('<table><tr><th colspan="2" onclick="bad()">列组</th></tr><tr><td>甲</td><td>乙</td></tr></table>')
+        dest, _ = archive(source, URL, self.root)
+        md = (dest / "article.md").read_text()
+        self.assertIn('<th colspan="2">列组</th>', md)
+        self.assertNotIn("onclick", md)
+        self.assertFalse((dest / "article.html").exists())
+
+    def test_review_manifest_validation_stops_before_fetch(self):
+        path = self.root / "decisions.json"
+        path.write_text('{"1":"unknown"}')
+        with patch.object(sys, "argv", ["archive_article.py", URL, "--output", str(self.root),
+                                         "--image-decisions", str(path)]), \
+                patch("archive_article.fetch") as fetch, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main(), 1)
+        fetch.assert_not_called()
+        self.assertIn("图片处理清单", error.getvalue())
 
 
 if __name__ == "__main__":
